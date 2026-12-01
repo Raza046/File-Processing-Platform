@@ -17,6 +17,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
     restart: unless-stopped
 
@@ -27,11 +33,12 @@ services:
     env_file:
       - .env
 
-    # healthcheck:
-    #   test : ["CMD", "curl", "-f", "http://localhost:8000/health/"]
-    #   interval: 5s
-    #   timeout: 5s
-    #   retries: 5
+    healthcheck:
+      test : ["CMD", "curl", "-f", "http://localhost:8000/health/"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
 
   nginx:
     container_name: nginx-reverse-proxy
@@ -74,7 +81,7 @@ services:
     build: .
     container_name: celery-worker
     # command: celery -A config worker --loglevel=info
-    command: celery -A config.celery:app worker --loglevel=info
+    command: celery -A config.celery:app worker --loglevel=info -E
     volumes:
       - .:/app
     env_file:
@@ -95,6 +102,60 @@ services:
       - db
       - rabbitmq
 
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: rabbitmq
+    restart: always
+    command: >
+      sh -c "rabbitmq-plugins enable --offline rabbitmq_prometheus &&
+             rabbitmq-server"
+
+    ports:
+      - "5673:5672"
+      - "15672:15672"
+
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    environment:
+      RABBITMQ_DEFAULT_VHOST: "/"
+      RABBITMQ_DEFAULT_USER: "guest"
+      RABBITMQ_DEFAULT_PASS: "guest"
+
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  localstack:
+    image: localstack/localstack
+    container_name: localstack
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=s3
+      - DEBUG=1
+      - LOCALSTACK_AUTH_TOKEN=ls-biMoJALu-halI-HAgU-FEVU-huhA9845c16a
+    volumes:
+      - ./localstack:/var/lib/localstack
+
+
+
+# Monitoring container config below
+
+
   flower:
     build: .
       # context: .
@@ -110,43 +171,131 @@ services:
     depends_on:
       - rabbitmq
 
-  rabbitmq:
-    image: rabbitmq:3-management
-    container_name: rabbitmq
-    restart: always
 
-    ports:
-      - "5673:5672"
-      - "15672:15672"
-
-    environment:
-      RABBITMQ_DEFAULT_VHOST: "/"
-      RABBITMQ_DEFAULT_USER: "guest"
-      RABBITMQ_DEFAULT_PASS: "guest"
-
-    volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
-
-  redis:
-    image: redis:7-alpine
-    container_name: redis
+  grafana:
+    image: grafana/grafana:11.5.2
     restart: unless-stopped
     ports:
-      - "6379:6379"
-
-  localstack:
-    image: localstack/localstack
-    container_name: localstack
-    ports:
-      - "4566:4566"
+      - "127.0.0.1:3000:3000"
     environment:
-      - SERVICES=s3
-      - DEBUG=1
-      - LOCALSTACK_AUTH_TOKEN=ls-biMoJALu-halI-HAgU-FEVU-huhA9845c16a
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
     volumes:
-      - ./localstack:/var/lib/localstack
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+      - loki
+      # - tempo
+      - pyroscope
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.0
+    restart: unless-stopped
+    command:
+      - --path.rootfs=/host
+    volumes:
+      - /:/host:ro,rslave
+    pid: host
+
+  # cadvisor:
+  #   image: ghcr.io/google/cadvisor:v0.60.6
+  #   restart: unless-stopped
+  #   privileged: true
+  #   devices:
+  #     - /dev/kmsg:/dev/kmsg
+  #   volumes:
+  #     - /:/rootfs:ro
+  #     - /var/run:/var/run:ro
+  #     - /sys:/sys:ro
+  #     - /var/lib/docker:/var/lib/docker:ro
+  #     - /dev/disk:/dev/disk:ro
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: ${POSTGRES_EXPORTER_DSN:?Set POSTGRES_EXPORTER_DSN in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.69.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on:
+      - redis
+
+  loki:
+    image: grafana/loki:3.4.2
+    restart: unless-stopped
+    command: -config.file=/etc/loki/config.yml
+    volumes:
+      - ./monitoring/loki/config.yml:/etc/loki/config.yml:ro
+      - loki_data:/loki
+
+  alloy:
+    image: grafana/alloy:v1.7.4
+    restart: unless-stopped
+    command: run /etc/alloy/config.alloy
+    volumes:
+      - ./monitoring/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+
+  # tempo:
+  #   image: grafana/tempo:2.7.1
+  #   restart: unless-stopped
+  #   command: -config.file=/etc/tempo/config.yml
+  #   volumes:
+  #     - ./monitoring/tempo/config.yml:/etc/tempo/config.yml:ro
+  #     - tempo_data:/var/tempo
+
+  pyroscope:
+    image: grafana/pyroscope:1.12.0
+    restart: unless-stopped
+    command: -config.file=/etc/pyroscope/config.yml
+    volumes:
+      - ./monitoring/pyroscope/config.yml:/etc/pyroscope/config.yml:ro
+      - pyroscope_data:/data
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.26.0
+    restart: unless-stopped
+    command: --config.file=/etc/blackbox/config.yml
+    volumes:
+      - ./monitoring/blackbox/config.yml:/etc/blackbox/config.yml:ro
+
+
+
+
+
+
 
 volumes:
   postgres_data:
   static_volume:
   rabbitmq_data:
+
+  grafana_data:
+  prometheus_data:
+  loki_data:
+  tempo_data:
+  pyroscope_data:
+

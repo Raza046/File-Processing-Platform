@@ -1,3 +1,5 @@
+from django.db import transaction
+from django.http import JsonResponse
 from django.shortcuts import render
 from rest_framework.viewsets import ReadOnlyModelViewSet
 from rest_framework.generics import CreateAPIView, RetrieveAPIView, UpdateAPIView
@@ -12,10 +14,13 @@ from files.models import File, ProcessingHistory
 from files.pagination import FileListPagination, ProcesingHistoryPagination
 from files.serializers import ( CompleteMultipartUploadSerializer, FileListSerializer, FileProcessingHistorySerializer, FileUpdateSerializer,
                                 FileUploadSerializer, GeneratePreSignedUrlSerializer, AbortMultipartUploadSerializer, ListPartsUploadedSerializer )
-from files.services.s3_service import generate_presigned_upload_url, create_multipart_upload, complete_multipart_upload, list_parts_uploaded
+from files.services.s3_service import generate_presigned_upload_url, create_multipart_upload, complete_multipart_upload, list_parts_uploaded, abort_multipart_upload, calculate_missing_parts
 # Create your views here.
 
 
+
+def health_check(request):
+    return JsonResponse({"status": "ok"}, status=200)
 
 class FilesListView(ReadOnlyModelViewSet):
     serializer_class = FileListSerializer
@@ -128,17 +133,18 @@ class CompleteFileUploadView(CreateAPIView):
 class AbortMultipartUploadView(CreateAPIView):
     serializer_class = AbortMultipartUploadSerializer
     model = File
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOwnerOfFilePermission]
 
     def post(self, request, *args, **kwargs):
 
         serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
 
         data = serializer.validated_data
         response = abort_multipart_upload(
             data["key"],
             data["upload_id"],
-            data["part_number"]
+            # data["part_number"]
         )
 
         print(response)
@@ -149,19 +155,22 @@ class AbortMultipartUploadView(CreateAPIView):
 class ListPartsUploadedView(CreateAPIView):
     serializer_class = ListPartsUploadedSerializer
     model = File
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOwnerOfFilePermission]
 
     def post(self, request, *args, **kwargs):
 
         serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
 
         data = serializer.validated_data
         response = list_parts_uploaded(
             data["key"],
             data["upload_id"]
         )
-
+        print("=========FINAL RESPONSE============")
         print(response)
+        print("=========FINAL RESPONSE============")
+        response.append({'missing_parts': calculate_missing_parts(response)})
 
         return Response(response, status = status.HTTP_200_OK)
 
@@ -170,14 +179,33 @@ class StartProcessingFileView(RetrieveAPIView):
     serializer_class = None
     model = File
     queryset = File.objects.all()
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsOwnerOfFilePermission]
 
     def get(self, request, *args, **kwargs):
 
-        file = self.get_object()
-        start_file_processing(file.id)
-        file.status = File.FileStatus.PROCESSING
-        file.save(update_fields=['status'])
+        with transaction.atomic():
+
+            # Perform database changes here.
+            file = self.get_object()
+            updated = File.objects.filter(
+                id=file.id,
+                status=File.FileStatus.PENDING,
+                integrity_status=File.IntegrityStatus.PENDING,
+            ).update(
+                status=File.FileStatus.PROCESSING,
+                integrity_status=File.IntegrityStatus.VERIFYING,
+            )
+            # file.status = File.FileStatus.PROCESSING
+            # file.save(update_fields=['status'])
+
+            if updated != 1:
+                ValueError(
+                    "File cannot be finalized in its current state"
+                )
+            
+            transaction.on_commit(
+                lambda: start_file_processing(file.id)
+            )
 
         return Response("Processing Started..!", status = status.HTTP_200_OK)
 

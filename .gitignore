@@ -2,3 +2,5 @@
 .env.*
 .envs/
 *.pyc
+*.pem
+*.key

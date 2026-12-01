@@ -1,0 +1,611 @@
+# 1. Implement S3 Multipart Upload for Large Files (DONE)
+
+Design and implement a multipart upload flow for large files (e.g., 5GB), where Django initiates the S3 multipart upload and generates presigned URLs, while the frontend splits the file into chunks and uploads them directly to S3 in parallel. Handle upload progress, failed-part retries, resume support, and final multipart completion before triggering Celery processing.
+
+- Initiate URL.                           DONE
+- Generate pre-signed url with parts      DONE
+- complete uploads                        DONE
+- abort upload
+- list parts uploaded
+
+
+
+# 2. Large File & Streaming Processing  (DONE)
+
+
+Problem
+
+Your current system should be able to process a file, but imagine:
+
+A user uploads a 10 GB CSV/PDF/video.
+
+You cannot simply download the entire file into Django/Celery worker memory.
+
+Exercise
+
+Build a processing pipeline that handles large files incrementally.
+
+For example:
+
+S3
+ │
+ │  10 GB file
+ ▼
+Celery Worker
+ │
+ ├── Read chunk 1 → process
+ ├── Read chunk 2 → process
+ ├── Read chunk 3 → process
+ ├── ...
+ └── Read chunk N → process
+
+Instead of:
+
+10 GB S3 file
+       ↓
+Worker memory
+       ↓
+10 GB RAM required ❌
+
+How would u process a 20Gb file with celery withou exahusting celery worker memory.
+
+
+
+### 3. Mass File Upload & Queue Backlog
+
+This is one of the most important exercises for your project.
+
+Problem:
+
+Suppose 50,000 users upload files within 10 minutes.
+
+Your API shouldn't synchronously process every file.
+
+Instead:
+
+Users
+ │
+ ▼
+Django API
+ │
+ ├── Store metadata
+ ├── S3
+ └── Publish task
+          │
+          ▼
+       RabbitMQ
+          │
+          ▼
+     Celery Workers
+
+Exercise
+
+Simulate:
+
+10,000 files
+50,000 files
+100,000 files
+1,000,000 logical files
+
+You don't need to physically create 1 million huge files.
+
+Generate metadata and tasks.
+
+Then intentionally create a bottleneck
+
+For example:
+
+Producer: 500 tasks/sec
+
+Workers: 200 tasks/sec
+
+Your queue should grow.
+
+Then observe:
+
+RabbitMQ
+
+Ready:
+    10,000
+    20,000
+    50,000
+    100,000
+    ...
+
+# Your task
+
+Determine:
+
+At what point does the queue start growing?
+How fast does it grow?
+How many workers are required?
+What happens to PostgreSQL?
+What happens to CPU?
+What happens to memory?
+What happens when RabbitMQ gets overloaded?
+Example experiment
+Workers       Throughput
+
+2             40/sec
+4             75/sec
+8             130/sec
+16            180/sec
+32            185/sec
+
+You should be able to explain why going from 16 → 32 workers provides almost no improvement.
+
+This is much more valuable in an interview than simply saying "I know Celery."
+
+Simulate a high-volume upload scenario where thousands of users upload files within a short period. Django should store file metadata in PostgreSQL, upload/store files in S3, and publish processing tasks to RabbitMQ instead of processing them synchronously. Intentionally make task production faster than worker consumption and observe how the queue backlog grows.
+
+Measure **producer rate, worker throughput, queue depth, task processing time, CPU/RAM, PostgreSQL load, and RabbitMQ performance**. Increase the number of workers and determine when the system reaches its throughput limit.
+
+**Example:**
+`Producer: 500 tasks/sec → Workers: 200 tasks/sec → RabbitMQ backlog continuously grows`
+
+**Challenge:** Explain what happens at `10K → 50K → 100K+` queued tasks and identify the bottleneck.
+
+---
+
+
+
+
+### 4. Horizontal Celery Worker Scaling
+
+Extend the mass-upload system by running Celery workers across multiple Docker containers/machines. Start with a single worker and gradually scale to 2, 4, 8, 16+ workers. Measure how processing throughput and task latency change as workers are added.
+
+Monitor **tasks/sec, queue depth, CPU/RAM, RabbitMQ throughput, PostgreSQL connections/queries, and S3 activity**. Identify the point where adding more workers provides little or no improvement because another component becomes the bottleneck.
+
+**Example:**
+`2 workers → 40 tasks/sec`
+`4 workers → 75 tasks/sec`
+`8 workers → 130 tasks/sec`
+`16 workers → 180 tasks/sec`
+`32 workers → 185 tasks/sec`
+
+**Challenge:** Determine whether the bottleneck is Celery, CPU, PostgreSQL, RabbitMQ, S3, network, or another resource.
+
+---
+
+
+### 5. Large CSV Parallel Processing      (DONE)
+
+Build a distributed pipeline for processing a very large CSV without treating the entire file as one Celery task. Split the CSV into manageable chunks and distribute those chunks across multiple Celery workers using `group`, `chord`, and task chains. Store intermediate results and aggregate them after all chunks have completed.
+
+Handle **invalid rows, duplicate records, malformed data, individual chunk failures, retries, partial completion, and final aggregation**.
+
+**Example:**
+`20 GB CSV → split into 10,000 chunks → Celery group → parallel workers → chord aggregation → final report → ProcessingHistory`
+
+**Challenge:** Simulate a failure such as **chunk #7 failing while 9,999 other chunks succeed**, then design the system so only the failed chunk is retried and the final aggregation happens correctly.
+
+100 million rows
+       ↓
+10,000 chunks
+       ↓
+100 workers processing chunks
+       ↓
+10,000 results
+       ↓
+Aggregation
+       ↓
+ProcessingHistory
+       ↓
+Final report
+
+
+
+
+
+### 6. Reliable Processing: Retry + DLQ + Idempotency
+
+Now deliberately make your system unreliable.
+
+Problem
+
+Processing can fail because of:
+
+S3 timeout
+corrupted file
+database connection failure
+external API failure
+worker crash
+network failure
+
+You need:
+
+Task
+ ↓
+Failure
+ ↓
+Retry
+ ↓
+Failure
+ ↓
+Retry
+ ↓
+Failure
+ ↓
+Permanent failure
+ ↓
+Dead Letter / Failed Task
+Exercise
+
+Implement and test:
+
+Retry
+
+Example:
+
+Attempt 1 → failure
+Attempt 2 → failure
+Attempt 3 → failure
+Attempt 4 → success
+
+with exponential backoff.
+
+Then test permanent failure
+Attempt 1 ❌
+Attempt 2 ❌
+Attempt 3 ❌
+        ↓
+Permanent failure
+        ↓
+DLQ / failed-task handling
+Then the important part:
+Idempotency
+
+Simulate:
+
+Task received
+     ↓
+Processing succeeds
+     ↓
+Worker crashes BEFORE ACK
+     ↓
+RabbitMQ redelivers task
+     ↓
+Same task executes again
+
+Your system should not produce:
+
+Result #1
+Result #2
+Result #3
+
+for the same logical processing operation.
+
+It should safely recognize:
+
+Processing already completed
+
+This is a very strong senior-level exercise.
+
+
+
+### 7. Priority Queues & Queue Isolation
+
+Imagine your system has:
+
+Normal files
+Urgent files
+Email notifications
+Cleanup jobs
+CSV processing
+PDF OCR
+
+If everything goes into one queue:
+
+file_processing
+
+a huge CSV workload could delay urgent processing.
+
+Exercise
+
+Design separate workloads:
+
+                RabbitMQ
+                   │
+       ┌───────────┼────────────┐
+       ▼           ▼            ▼
+    urgent      normal       cleanup
+      │            │            │
+      ▼            ▼            ▼
+  Workers       Workers       Workers
+Example
+
+At 10:00:
+
+Normal queue:
+500,000 tasks
+
+Urgent queue:
+10 tasks
+
+The urgent tasks should not wait behind all 500,000 normal tasks.
+
+Then practice priority
+
+For example:
+
+Priority 1 → Critical
+Priority 5 → Normal
+Priority 9 → Low
+Challenge
+
+Don't just implement priority.
+
+Ask:
+
+"Can low-priority jobs starve indefinitely?"
+
+Then design a solution for fairness.
+
+
+
+### 8. Database Scalability & Optimization
+
+This is essential because your current architecture has PostgreSQL involved in almost every processing operation.
+
+Problem
+
+Imagine:
+
+1 million files
+
+and every task performs:
+
+SELECT File
+UPDATE File
+INSERT ProcessingHistory
+UPDATE File
+
+You could quickly create millions of database operations.
+
+Exercise
+
+Intentionally create inefficient processing.
+
+Then monitor:
+
+query count
+query duration
+DB CPU
+DB connections
+locks
+slow queries
+sequential scans
+index usage
+Practice optimizations
+
+Work through:
+
+N+1 queries
+      ↓
+select_related / prefetch_related
+Repeated individual INSERTs
+      ↓
+bulk operations
+Repeated UPDATEs
+      ↓
+bulk update strategies
+Sequential scan
+      ↓
+appropriate indexes
+Then increase Celery workers
+
+For example:
+
+4 workers
+ ↓
+8 workers
+ ↓
+16 workers
+ ↓
+32 workers
+
+Watch PostgreSQL.
+
+You may discover:
+
+4 workers  → good
+8 workers  → better
+16 workers → better
+32 workers → PostgreSQL saturated
+
+Then determine the optimal concurrency.
+
+Senior-level question
+
+"Why did increasing Celery concurrency from 16 to 32 make your application slower?"
+
+You should eventually be able to answer this from your own experiment.
+
+
+
+### 9. Multipart + Resumable Uploads + File Integrity
+
+You already have presigned S3 uploads, so this is a natural next step.
+
+Your current flow is roughly:
+
+Django
+  ↓
+Generate presigned URL
+  ↓
+Client
+  ↓
+S3
+
+Now support:
+
+20 GB file.
+
+Exercise A — Multipart upload
+
+Break: 20 GB  into: Part 1, Part 2 ...
+
+Upload parts independently.
+
+Then:
+
+All parts uploaded
+       ↓
+Complete multipart upload
+       ↓
+File available
+Exercise B — Resume
+
+Suppose:
+
+Part 1 ✓
+Part 2 ✓
+Part 3 ✓
+Part 4 ✓
+Part 5 ✗
+
+Network disconnects.
+
+The user reconnects.
+
+You should not restart from Part 1.
+
+Continue from the incomplete part.
+
+Exercise C — Integrity
+
+Calculate a file hash and verify:
+
+Client hash
+      ↓
+Uploaded object
+      ↓
+Server/worker verification
+      ↓
+Match?
+ ├── Yes → VALID
+ └── No  → CORRUPTED
+Exercise D — Deduplication
+
+User uploads the same file twice:
+
+report.pdf
+SHA256 = ABC123...
+
+Second upload:
+
+Same SHA256
+      ↓
+File already exists
+      ↓
+Don't store another physical copy
+
+This gives you four separate storage scalability problems within one exercise.
+
+
+Observability + Production Load Testing
+
+This should be your final exercise because it ties everything together.
+
+You shouldn't just say:
+
+"The system works."
+
+You should be able to say:
+
+"At 16 workers, the platform processes approximately X files/sec. At 32 workers, PostgreSQL becomes the bottleneck."
+
+Build monitoring around:
+                 MFP
+                  │
+      ┌───────────┼───────────┐
+      ▼           ▼           ▼
+   Django     RabbitMQ     Celery
+      │           │           │
+      └───────────┼───────────┘
+                  ▼
+             PostgreSQL
+                  │
+                  ▼
+                  S3
+
+Monitor:
+
+1. Django:
+    requests/sec
+    latency
+    4xx
+    5xx
+    upload rate
+
+2. RabbitMQ
+    ready messages
+    unacked messages
+    publish rate
+    consume rate
+    queue depth
+    consumers
+
+3. Celery
+    active tasks
+    completed tasks
+    failed tasks
+    retries
+    task duration
+    worker CPU/RAM
+
+4. PostgreSQL
+    connections
+    slow queries
+    query duration
+    locks
+    CPU
+    I/O
+
+5. S3
+    upload failures
+    download failures
+    latency
+    object count/storage
+
+
+
+Exercise
+
+Create a load-test progression:
+
+10,000 files
+       ↓
+50,000
+       ↓
+100,000
+       ↓
+500,000
+       ↓
+1,000,000
+
+For each test record:
+
+Workers
+Throughput
+Queue depth
+Average task duration
+P95 task duration
+DB CPU
+DB connections
+RabbitMQ memory
+Worker CPU
+Worker memory
+Failure rate
+
+Then produce a conclusion such as:
+
+"Increasing workers from 4 to 16 improved throughput by 4.2×, but increasing to 32 produced only a 5% improvement because PostgreSQL became the limiting component."
+
+That is the kind of statement that makes this a serious scalability project rather than a CRUD + Celery project.
+
+
+
+
+REMAINING:
+

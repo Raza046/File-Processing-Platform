@@ -1,8 +1,10 @@
+import hashlib
 import math
 import uuid
 
 import boto3
 from botocore.exceptions import ClientError
+from math import ceil
 
 from django.conf import settings
 
@@ -21,24 +23,68 @@ s3_client = boto3.client(
 )
 
 
-def download_from_localstack_s3(bucket_name, object_key, start, end):
+class ChunkIntegrityError(Exception):
+    pass
+
+
+class FileProcessingCancelled(Exception):
+    pass
+
+
+def download_from_localstack_s3(bucket_name, object_key, start, end, expected_hash):
     # Initialize the S3 client targeting LocalStack
     try:
         print("--------DOWNLOADING FILE----------")
         # Download the file to your specified local directory
-        downloaded_chunk = s3_client.get_object(Bucket=bucket_name, Key=object_key, Range=f"bytes={start}--{end}")
-        print(f"Successfully downloaded {object_key} with range : bytes= {start}--{end} ")
+        downloaded_chunk = s3_client.get_object(Bucket=bucket_name, Key=object_key, Range=f"bytes={start}-{end}")
+        print(f"Successfully downloaded {object_key} with range : bytes= {start}-{end} ")
         response = {
             "object Key":object_key,
             "data":downloaded_chunk,
-            "chunk_range": f"bytes={start}--{end}"
+            "chunk_range": f"bytes={start}-{end}"
         }
         print(response['data']['Body'])
         print("--------DOWNLOADED FILE----------")
-        return response
+
+
+        # Here I have to verify the chunk
+
+        try:
+            # read the actual bytes from StreamingBody
+            file_content = downloaded_chunk['Body'].read()
+
+        finally:
+            # closing the network stream
+            downloaded_chunk["Body"].close()
+
+        actual_hash = hashlib.sha256(
+        file_content
+        ).hexdigest()
+
+        expected_size = end - start + 1
+
+        if (
+            len(file_content) != expected_size
+            or actual_hash.lower() != expected_hash.lower()
+        ):
+            raise ChunkIntegrityError(
+                f"Integrity failed: key={object_key}, "
+                f"range={start}-{end}"
+            )
+
+        print("--------CHUNK VERIFIED----------")
+
+        return {
+            "object_key": object_key,
+            "content": file_content,
+            "integrity_verified": True,
+            "sha256": actual_hash,
+            "size": len(file_content),
+        }
 
     except ClientError as e:
-        print(f"Error downloading file: {e}")
+        print("S3 download failed: %s", e)
+        raise
 
 
 def create_multipart_upload(file_name, file_size):
@@ -49,7 +95,7 @@ def create_multipart_upload(file_name, file_size):
         Key=key
     )
     file_size_in_MBs = file_size / (1024 * 1024) # into MBs
-    part_size = math.ceil(file_size_in_MBs / 50) # each part 50MB
+    part_size = math.ceil(file_size_in_MBs / 10) # each part 50MB
 
 
     print("=============MULTIPART-UPLOAD===============")
@@ -121,12 +167,43 @@ def abort_multipart_upload(key, upload_id):
 
 def list_parts_uploaded(key, upload_id):
 
-    response = s3_client.list_parts(
+    paginator = s3_client.get_paginator('list_parts')
+
+    pages = paginator.paginate(
         Bucket=settings.AWS_STORAGE_BUCKET_NAME,
         Key=key,
         UploadId=upload_id
     )
     print("=============LIST PARTS-UPLOADED===============")
-    print(response)
+    print(pages)
     print("=============LIST PARTS-UPLOADED===============")
-    return response
+
+    parts = []
+
+    for page in pages:
+        for part in page.get("Parts", []):
+            parts.append({
+                "part_number": part["PartNumber"],
+                "etag": part["ETag"],
+                "size": part["Size"],
+            })
+
+    return sorted(parts, key=lambda p: p["part_number"])
+
+
+def calculate_missing_parts(uploaded_parts):
+
+    file_size = 50 * 1024 * 1024
+    part_size = 10 * 1024 * 1024
+
+    total_parts = ceil(file_size / part_size)
+
+    uploaded_numbers = {
+        part["part_number"]
+        for part in uploaded_parts
+    }
+
+    expected_numbers = set(range(1, total_parts + 1))
+
+    return sorted(expected_numbers - uploaded_numbers)
+

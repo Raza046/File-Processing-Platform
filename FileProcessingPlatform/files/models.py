@@ -33,6 +33,13 @@ class File(CommonDateTimeAbstractModel):
         PENDING = "pending", "PENDING"
         COMPLETED = "completed", "COMPLETED"
 
+    class IntegrityStatus(models.TextChoices):
+        VERIFIED = "verified", "VERIFIED"
+        VERIFYING = "verifying", "VERIFYING" 
+        PENDING = "pending", "PENDING"
+        CORRUPTED = "corrupted", "CORRUPTED"
+
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     uploaded_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="files")
 #    re_upload_id = models.PositiveIntegerField(validators=[MinValueValidator(1)])
@@ -41,8 +48,11 @@ class File(CommonDateTimeAbstractModel):
     file_type = models.CharField(choices=FileType.choices, default=FileType.TXT, max_length=100)
     status = models.CharField(choices=FileStatus.choices, default=FileStatus.PENDING, max_length=100)
     storage_path = models.TextField()
-    metadata = models.TextField()
-    content_hash = models.CharField(max_length=64)
+    metadata = models.JSONField(default=dict, blank=True)
+#    content_hash = models.TextField()
+    chunk_size = models.PositiveBigIntegerField(validators=[MinValueValidator(1)])
+    chunk_hashes = models.JSONField(default=list, blank=True)
+    integrity_status = models.CharField(choices=IntegrityStatus.choices, default=IntegrityStatus.PENDING, max_length=100)
     # parts_completed = models.PositiveIntegerField(default=0)
 
     def __str__(self):

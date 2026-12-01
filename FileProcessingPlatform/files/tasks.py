@@ -1,7 +1,9 @@
+from math import ceil
+
 from celery import shared_task, chain, chord
 from config.celery import app
 from pydantic import ValidationError
-from files.services.s3_service import download_from_localstack_s3
+from files.services.s3_service import ChunkIntegrityError, FileProcessingCancelled, download_from_localstack_s3
 from files.services.file_content_hash import calculate_sha256
 from pypdf import PdfReader
 from PIL import Image
@@ -25,30 +27,51 @@ metadata update in DB
 """
 
 
+def check_file_cancelled(file_id):
+    if File.objects.filter(
+        id=file_id,
+        integrity_status=File.IntegrityStatus.CORRUPTED,
+    ).exists():
+        raise FileProcessingCancelled(
+            f"Processing cancelled for file {file_id}"
+        )
+
+
 def start_file_processing(file_id: int):
 
     file = File.objects.get(id=file_id)
     chain_tasks = []
-    total_chunks = get_chunks(file.file_size)
+    # total_chunks = get_chunks(file.file_size)
+    
+    file_size = file.file_size
+    chunk_size = file.chunk_size
 
-    part_size = file.file_size // total_chunks
-    # 50 by 2 = 25
+    if not file_size or not chunk_size or chunk_size <= 0:
+        raise ValueError("Invalid file or chunk size")
 
-    for chunk_number in range(total_chunks):
+    total_chunks = ceil(file_size / chunk_size)
+
+    if len(file.chunk_hashes) != total_chunks:
+        raise ValueError(
+            "Number of chunk hashes does not match chunk count"
+        )
+
+    for chunk_index in range(total_chunks):
         print("INSIDE CHUNK LOOP")
-        start  = chunk_number * part_size
-
-        if chunk_number == total_chunks - 1:
-            end = file.file_size - 1
-        else:
-            end = start + part_size - 1
+        start  = chunk_index * chunk_size
+        end = min(start + chunk_size, file_size) - 1
+        # if chunk_index == total_chunks - 1:
+        #     end = file.file_size - 1
+        # else:
+        #     end = start + chunk_size - 1
 
         print(
             f"Downloading chunk: file_id = {file_id}, start = {start}, end = {end}"
         )
 
         chain_tasks.append(chain(
-            process_file_chunk.s(file_id, start, end),
+            # process_file_chunk.s(file_id, start, end),
+            process_csv.si(str(file_id), chunk_index, start, end)
             # process_file_task.s(file_id),
             # upload_file_chunk.s(file_id),
         ))
@@ -59,56 +82,43 @@ def start_file_processing(file_id: int):
     )
 
     print(f"Result: {result}")
-
-
-
-def get_chunks(file_size):
-    # if file_size > (1e+8)-1:
-    #     return 10
-    return 2
+    return result
 
 
 @app.task
 def call_back(results, file_id):
+    # file_instance = File.objects.get(id=file_id)
 
-    print("CALLBACK RESULTS:", results)
-    file_instance = File.objects.get(id=file_id)
-    file_instance.status = "completed"
-    file_instance.save(
-        update_fields=["status"]
+    metadata = {
+        "total_chunks": len(results),
+        "all_chunks_verified": all(
+            result["integrity_verified"]
+            for result in results
+        ),
+    }
+
+    # file_instance.metadata = metadata
+    # file_instance.status =  File.FileStatus.COMPLETED
+    # file_instance.integrity_status = File.IntegrityStatus.VERIFIED
+    # file_instance.save(
+    #     update_fields=["metadata", "status", "integrity_status"]
+    # )
+
+    updated = File.objects.filter(
+        id=file_id,
+        status=File.FileStatus.PROCESSING,
+        integrity_status=File.IntegrityStatus.VERIFYING
+    ).update(
+        metadata=metadata,
+        status=File.FileStatus.COMPLETED,
+        integrity_status = File.IntegrityStatus.VERIFIED
     )
-    return True
 
+    if updated != 1:
+        raise ValueError("File cannot be finalized in its current state")
 
-# @app.task
-# def download_file_chunk(file_id: int, start: int, end: int):
+    return metadata
 
-#     print("------INSIDE DONWLOAD CHUNK METHOD----------")
-
-#     file_instance = File.objects.get(id=file_id)
-
-#     # response = cli.get_object(
-#     #     Bucket="my-bucket",
-#     #     Key="my-file",
-#     #     Range=f"bytes={start}-{end}",
-#     # )
-
-#     response = download_from_localstack_s3(
-#         bucket_name="my-bucket",
-#         object_key=file_instance.file_name,
-#         start=start,
-#         end=end
-#         # destination_path=f"/tmp/{file_instance.storage_path}"
-#     )
-
-#     return True
-
-
-# @app.task
-# def upload_file_chunk(file_id: int):
-
-#     # check if the initate API is called. Ned to store something in DB.
-#     file_instance = File.objects.get(id=file_id)
 
 @app.task
 def process_file_chunk(file_id: int, start: int, end: int):
@@ -128,7 +138,7 @@ def process_file_chunk(file_id: int, start: int, end: int):
         "application/csv",
         "application/vnd.ms-excel",
     ]:
-        return process_csv.delay(str(file_instance.id), str(start), str(end))
+        return process_csv(str(file_instance.id), str(start), str(end))
 
     else:
         raise ValueError(f"Unsupported file type: {content_type}")
@@ -170,40 +180,51 @@ def process_pdf(self, file_instance_id):
 
 @shared_task(
     bind=True,
-    autoretry_for=(Exception,),
+    autoretry_for=(Exception, TimeoutError, ConnectionError),
+    dont_autoretry_for=(ChunkIntegrityError, FileProcessingCancelled,),
     retry_backoff=True,
-    retry_kwargs={"max_retries": 3},
+    retry_backoff_max=60,
+    retry_jitter=True,
+    max_retries=3,
 )
-def process_csv(self, file_instance_id, start, end):
+def process_csv(self, file_instance_id, chunk_index, start, end):
 
     print("-------INSIDE PROCESS CSV-----------")
 
+    # STEP 1 — Check before downloading
+    check_file_cancelled(file_instance_id)
+
     # file_obj = file_instance.file.open("rb")
-    file_instance = File.objects.get(id=file_instance_id)
+    file_instance = File.objects.only(
+        "file_name",
+        "chunk_hashes"
+    ).get(id=file_instance_id)
     # Download the file from S3.
+
+    expected_hash = file_instance.chunk_hashes[
+            chunk_index
+        ]
 
     downloaded_file_response = download_from_localstack_s3(
         bucket_name="my-bucket",
         object_key=file_instance.file_name,
         start=start,
-        end=end
+        end=end,
+        expected_hash=expected_hash
     )
 
-    file_content = downloaded_file_response["data"]["Body"].read()
-    print("++++++++++++++++++++++++++++")
-    print("++++++++++++++++++++++++++++")
-    print(downloaded_file_response["data"]["Body"])
-    print(file_content)
-    print("++++++++++++++++++++++++++++")
-    print("++++++++++++++++++++++++++++")
-    df = pd.read_csv(BytesIO(file_content))
-#    df = pd.read_csv(downloaded_file_response["Body"].read())
+    check_file_cancelled(file_instance_id)
 
-    # hashed_content = calculate_sha256(f"/tmp/{file_instance.storage_path}")
-    # print(f"Hashed Content: {hashed_content}")
-    # if file_instance.content_hash == hashed_content:
-    #     print("File already processed..!")
-    #     return ValidationError("File already processed..!")
+    file_content = downloaded_file_response["content"]
+    print("++++++++++++++++++++++++++++")
+    print("++++++++++++++++++++++++++++")
+    print(downloaded_file_response["content"])
+    print(file_content[:10])
+    print("++++++++++++++++++++++++++++")
+    print("++++++++++++++++++++++++++++")
+
+
+    df = pd.read_csv(BytesIO(file_content))
 
     total_rows = len(df)
     total_columns = len(df.columns)
@@ -212,15 +233,8 @@ def process_csv(self, file_instance_id, start, end):
         "rows": total_rows,
         "columns": total_columns,
         "column_names": list(df.columns),
+        "integrity_verified": downloaded_file_response["integrity_verified"],
     }
-
-    # Example:
-    # store parsed rows into DB here
-
-    file_instance.metadata = metadata
-    file_instance.save(
-        update_fields=["metadata"]
-    )
 
     return metadata
 

@@ -1,0 +1,1178 @@
+# **MFP Project — Four Advanced Backend Engineering Tasks**
+
+We'll focus on the four tasks you selected and relate every concept to your existing **Massive File Processing Platform (MFP)**.
+
+Your current architecture already includes Django/DRF, PostgreSQL, S3/LocalStack, RabbitMQ, Celery, Redis, Docker and Grafana. You also have multipart uploads, chunk-based file processing and Celery chains/groups/chords.
+
+That gives us a strong foundation. You don't need to rebuild the project; you need to make the existing system **more reliable, efficient, scalable and fault-tolerant**.
+
+I recommend understanding these four tasks as separate engineering problems:
+
+| Task                                   | Main objective      | Key question                                                                                |
+| -------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------- |
+| 1. Retry + DLQ + Idempotency           | Reliability         | What happens when processing fails, crashes or executes twice?                              |
+| 2. Database Scalability & Optimization | Efficiency          | Can PostgreSQL handle thousands of concurrent file-processing operations?                   |
+| 3. Multipart + Resume + Integrity      | Storage reliability | Can a 20 GB upload survive connection failures without corruption or unnecessary reuploads? |
+| 4. Horizontal Celery Worker Scaling    | Processing capacity | Can additional worker instances increase throughput without overwhelming dependencies?      |
+
+
+
+
+# **Part 1 — Understanding all four tasks**
+
+## **1. Retry + Dead Letter Queue + Idempotency**
+
+Priority: Critical reliability
+
+### **A. The problem**
+
+Imagine a user uploads a 5 GB CSV file.
+
+Your existing processing pipeline looks approximately like this:
+
+**Django → RabbitMQ**
+
+Publish file-processing workflow
+
+**Celery: Download chunk**
+
+**Celery: Process CSV**
+
+**Celery: Upload result**
+
+**Chord callback: Finalize**
+
+Now suppose the `process_csv` task fails because PostgreSQL is temporarily unavailable.
+
+Without a proper reliability design, the workflow might fail, leave incomplete state or produce inconsistent results.
+
+You need three different mechanisms.
+
+### **B. Retry — Recover from temporary failures**
+
+A retry reruns an operation after a failure that may be temporary.
+
+Examples:
+
+| Failure                               | Should retry? | Reason                                     |
+| ------------------------------------- | ------------- | ------------------------------------------ |
+| Temporary S3 timeout                  | Yes           | S3 may recover                             |
+| Temporary PostgreSQL connection error | Usually yes   | Connection may recover                     |
+| HTTP 503 from external API            | Yes           | Temporary service failure                  |
+| Malformed CSV structure               | Usually no    | Retrying won't repair the file             |
+| Unsupported file format               | No            | Permanent validation error                 |
+| Missing S3 object                     | Depends       | It may be temporary or permanently missing |
+
+For example:
+
+1. **Attempt 1:** Download from S3 fails with timeout
+2. **Wait:** Retry after 2 seconds
+3. **Attempt 2:** S3 still unavailable
+4. **Wait:** Retry after 4 seconds
+5. **Attempt 3:** Download succeeds
+
+Illustrative exponential-backoff schedule
+
+The advantage of exponential backoff is that temporarily failing dependencies aren't immediately overwhelmed by repeated requests. Add random jitter so thousands of tasks don't retry simultaneously.
+
+### **C. Dead Letter Queue — Handle messages that cannot be processed**
+
+Now suppose all retry attempts fail.
+
+You don't want the task to retry forever.
+
+Instead, the processing operation should enter a permanent failure state, with enough information for investigation or safe reprocessing.
+
+A RabbitMQ **Dead Letter Queue (DLQ)** can hold messages that RabbitMQ dead-letters after certain events, including rejection without requeue or delivery-limit exhaustion. It is typically connected through a Dead Letter Exchange (DLX).&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.rabbitmq.com\&sz=32)
+
+RabbitMQ
+
+
+
+**csv_queue**
+
+Normal processing
+
+**Celery retries**
+
+Temporary failures, bounded attempts
+
+**Permanent failure**
+
+**Dead Letter Exchange → csv_dlq**
+
+Retain failed message for investigation
+
+**Important distinction:** Celery's ordinary `retry()` and exhausted retry limit do not automatically put the original message into a RabbitMQ DLQ. Celery retries generally publish another task message. You must deliberately implement a terminal-failure strategy and configure any broker-level rejection/dead-lettering behavior.
+
+For MFP, I recommend separating two concepts:
+
+- **Application failure record:** The file/chunk is marked `FAILED` with its error details.
+- **RabbitMQ DLQ:** A message is retained for inspection or controlled replay when broker dead-lettering is appropriate.
+
+You can use both, but they serve different purposes.
+
+### **D. Idempotency — Prevent duplicated processing effects**
+
+This is arguably the most important reliability concept.
+
+Imagine:
+
+1. Celery processes a CSV chunk successfully.
+2. The output is uploaded to S3.
+3. The worker crashes before RabbitMQ receives the final acknowledgement.
+4. RabbitMQ delivers the task again.
+5. Another worker processes the same chunk.
+
+Without idempotency, you might create:
+
+```
+results/file123/chunk7-result-1.csv
+results/file123/chunk7-result-2.csv
+```
+
+Or insert the same CSV rows into PostgreSQL twice.
+
+With idempotency, the second execution recognizes that the operation has already been completed and avoids duplicate side effects.
+
+An idempotency key could be:
+
+```
+file_id + processing_version + chunk_number
+```
+
+For example:
+
+```
+file-123:v1:chunk-7
+```
+
+This identifies the *logical operation*, regardless of which Celery task ID executes it.
+
+**Your desired result:** One logical chunk produces one committed result, even if its task executes multiple times.
+
+Note that safe retries generally provide *at-least-once execution*, not literal exactly-once execution. Idempotency is what makes the repeated attempts safe.
+
+## **2. Database Scalability & Optimization**
+
+Priority: High performance
+
+### **A. The problem**
+
+Your MFP uses PostgreSQL for file records, processing metadata and status updates.
+
+Imagine 100,000 files are submitted. Each workflow makes five database queries:
+
+| Operation                   | Queries per workflow |
+| --------------------------- | -------------------- |
+| Fetch file metadata         | 1                    |
+| Update status to PROCESSING | 1                    |
+| Insert ProcessingHistory    | 1                    |
+| Update processed result     | 1                    |
+| Mark workflow COMPLETED     | 1                    |
+| **Total**                   | **5**                |
+
+That means approximately **500,000 database operations** for 100,000 workflows, before accounting for chunk-level queries.
+
+This is an illustrative workload, not a measured query count from your project.
+
+The question is whether PostgreSQL can handle those operations efficiently when Celery concurrency increases.
+
+### **B. Four common bottlenecks**
+
+**1. Too many database queries**
+
+Suppose every chunk repeatedly fetches its parent File record.
+
+For 1,000 chunks, that could mean 1,000 similar `SELECT` operations.
+
+Could some metadata be fetched once and passed as a small, immutable task argument instead?
+
+**2. Missing indexes**
+
+Suppose processing history contains one million rows.
+
+You frequently execute:
+
+```
+SELECT *
+FROM files_processinghistory
+WHERE file_id = 123
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+Without a suitable index, PostgreSQL may need to inspect many rows.
+
+An index such as `(file_id, created_at DESC)` may substantially improve this query, depending on the data and query plan.
+
+**3. Database locking**
+
+Imagine 20 Celery tasks all update the same File row:
+
+```
+File.status = PROCESSING
+File.progress = ...
+```
+
+They may compete for the same row lock.
+
+Adding more workers could increase waiting rather than increase throughput.
+
+**4. Connection saturation**
+
+Suppose each Celery worker process opens a PostgreSQL connection.
+
+As you scale from 4 to 16 to 32 execution processes, database connection usage may rise.
+
+Connections consume resources, and too many concurrent operations can overwhelm PostgreSQL even if the server accepts every connection.
+
+### **C. What database optimization means**
+
+You need to identify inefficient operations and improve them.
+
+| Technique             | Purpose                                                   |
+| --------------------- | --------------------------------------------------------- |
+| `select_related()`    | Avoid extra queries when accessing related single objects |
+| `prefetch_related()`  | Fetch related collections efficiently                     |
+| `bulk_create()`       | Reduce overhead from individual INSERTs                   |
+| `bulk_update()`       | Update many records efficiently                           |
+| Indexing              | Speed up commonly filtered/sorted queries                 |
+| `EXPLAIN ANALYZE`     | Understand actual query execution                         |
+| Short transactions    | Reduce lock duration                                      |
+| Connection management | Prevent connection exhaustion                             |
+| `pg_stat_statements`  | Identify expensive SQL over time                          |
+
+PostgreSQL's `pg_stat_statements` tracks query execution statistics, while `EXPLAIN ANALYZE` lets you investigate the behavior of individual queries.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.postgresql.org\&sz=32)
+
+PostgreSQL
+
+
+
+**Your goal:** Make database processing efficient enough that increasing Celery concurrency actually improves system throughput.
+
+## **3. Multipart Upload + Resume + File Integrity**
+
+Priority: Storage reliability
+
+You've already implemented multipart initialization, presigned part URLs and upload completion.
+
+Your next goal is to make the upload **resumable, verifiable and safe to finalize**.
+
+### **A. The problem**
+
+Imagine a user uploads a 20 GB file.
+
+The frontend divides it into 100 parts of approximately 200 MB each.
+
+At part 75, the user's connection fails.
+
+Without resume support:
+
+```
+20 GB upload
+    ↓
+Network failure at part 75
+    ↓
+Restart entire upload
+    ↓
+Wasted bandwidth and time
+```
+
+With resume support:
+
+```
+20 GB upload
+    ↓
+Parts 1–74 uploaded
+    ↓
+Network disconnected
+    ↓
+Reconnect
+    ↓
+Identify missing parts
+    ↓
+Upload remaining parts
+    ↓
+Complete multipart upload
+```
+
+S3's multipart APIs support listing uploaded parts before completion.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://docs.aws.amazon.com\&sz=32)
+
+Amazon Simple Storage Service
+
+
+
+### **B. How resume works**
+
+Every S3 multipart session has an **UploadId**.
+
+You need to retain enough information to recover that session:
+
+- UploadId
+- S3 bucket and object key
+- File size
+- Part size and total part count
+- Upload state
+- Uploaded part numbers and ETags, or the ability to retrieve them from S3
+
+When the frontend reconnects, Django asks S3 which parts already exist.
+
+Then the frontend uploads only the missing parts.
+
+You do **not** need to store the entire 20 GB file in Django memory.
+
+### **C. File integrity**
+
+Resume is only half the task. You also need confidence that the uploaded file's bytes match the original.
+
+For example:
+
+```
+Original file SHA-256:
+9a61...f203
+
+Uploaded object SHA-256:
+9a61...f203
+
+Result: VALID
+```
+
+If hashes differ, the file should not enter your normal processing pipeline.
+
+One critical S3 detail: **a multipart object's ETag is not generally the SHA-256 or MD5 hash of the complete file**. Don't use the final ETag as a substitute for your full-file checksum.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://docs.aws.amazon.com\&sz=32)
+
+Amazon Simple Storage Service
+
+
+
+You can use supported S3 checksum mechanisms and/or your own streaming SHA-256 verification, depending on your chosen integrity requirements and LocalStack compatibility.
+
+### **D. Deduplication**
+
+Your TODO also includes deduplication.
+
+Suppose the same 5 GB CSV is uploaded twice.
+
+Both have identical SHA-256 hashes.
+
+Instead of storing two physical copies, you may reuse the existing verified object while keeping separate user-level file records.
+
+Deduplication requires careful ownership and authorization checks. Never expose another user's object merely because the hashes match.
+
+## **4. Horizontal Celery Worker Scaling**
+
+Priority: Scalable architecture
+
+### **A. The problem**
+
+Currently, your workload is processed through a Celery worker with several execution processes.
+
+For example:
+
+```
+RabbitMQ
+    |
+    v
+Celery Worker A
+    ├── Process 1
+    ├── Process 2
+    ├── Process 3
+    └── Process 4
+```
+
+You have already planned to test concurrency 2 versus 4.
+
+But **increasing one worker's concurrency is different from horizontal scaling**.
+
+Horizontal scaling means running additional independent worker instances, potentially across different machines.
+
+**RabbitMQ Broker**
+
+Shared task queues
+
+Worker A
+
+P1
+
+P2
+
+Worker B
+
+P1
+
+P2
+
+Worker C
+
+P1
+
+P2
+
+Three worker instances, each with concurrency 2: six execution slots in total.
+
+### **B. Why horizontal scaling can improve performance**
+
+Suppose one Celery worker processes 10 tasks/sec.
+
+If tasks can execute independently and sufficient resources are available:
+
+| Worker instances | Example throughput |
+| ---------------- | ------------------ |
+| 1                | 10 tasks/sec       |
+| 2                | 19 tasks/sec       |
+| 4                | 35 tasks/sec       |
+| 8                | 48 tasks/sec       |
+
+These numbers are hypothetical.
+
+Notice that adding workers doesn't necessarily double performance.
+
+That is because the rest of your architecture has finite capacity:
+
+- PostgreSQL connections and query throughput
+- RabbitMQ delivery capacity
+- S3/network throughput
+- Redis result-backend capacity
+- CPU and memory
+
+Eventually, one of these shared components becomes the limiting resource.
+
+### **C. Why this matters for your project**
+
+You want to be able to explain:
+
+> I increased Celery worker capacity while keeping the workload constant. Throughput initially improved, but after a certain point the improvement diminished because another component became the bottleneck.
+
+That is meaningful evidence of scalability engineering—not simply starting more containers.
+
+# **Part 2 — How to implement these features in your MFP**
+
+I'll describe the implementation in terms of Django models, Celery configuration, RabbitMQ, S3 APIs and test cases.
+
+## **Task 1 — Implement Retry + DLQ + Idempotency**
+
+### **Step 1: Classify task failures**
+
+Start with your existing tasks, particularly:
+
+- `download_chunk`
+- `process_csv`
+- `upload_chunk`
+- Final aggregation/callback tasks
+
+Define which failures should trigger retries.
+
+For example:
+
+| Task           | Retryable failure                      | Permanent failure                              |
+| -------------- | -------------------------------------- | ---------------------------------------------- |
+| Download       | S3 timeout, temporary connection error | Invalid object key or confirmed deleted object |
+| Process CSV    | Temporary DB connection failure        | Unsupported CSV or invalid schema              |
+| Upload result  | Temporary S3 error                     | Invalid destination configuration              |
+| Final callback | Temporary DB/backend error             | Irrecoverable inconsistent results             |
+
+Avoid simply retrying every exception. A malformed CSV will still be malformed on the tenth attempt.
+
+### **Step 2: Configure bounded Celery retries**
+
+For example, your download task could use:
+
+```
+from celery import shared_task@shared_task(    bind=True,    autoretry_for=(TimeoutError, ConnectionError),    retry_backoff=True,    retry_backoff_max=60,    retry_jitter=True,    max_retries=3,)def download_chunk(self, file_id, chunk_number):    ...
+```
+
+This demonstrates the configuration pattern. In your actual implementation, use the specific transient exceptions raised by your S3 client.
+
+Celery supports automatic retry, exponential backoff and jitter.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://docs.celeryq.dev\&sz=32)
+
+Celery 5.5.3 documentation
+
+
+
+**Test:** Simulate two temporary S3 failures followed by a successful request.
+
+Expected result: the same logical chunk succeeds without duplicate processing effects.
+
+### **Step 3: Implement idempotency before late acknowledgements**
+
+Consider adding a `ProcessingChunk` model or extending an equivalent chunk-tracking model if you already have one.
+
+Useful fields:
+
+| Field                | Purpose                                |
+| -------------------- | -------------------------------------- |
+| `file_id`            | Parent file                            |
+| `processing_version` | Distinguish reprocessing runs          |
+| `chunk_number`       | Identify individual chunk              |
+| `status`             | PENDING, PROCESSING, COMPLETED, FAILED |
+| `output_s3_key`      | Deterministic output location          |
+| `attempt_count`      | Number of attempts                     |
+| `completed_at`       | Successful completion timestamp        |
+
+Add a database uniqueness constraint on:
+
+`(file_id, processing_version, chunk_number)`
+
+This prevents duplicate logical chunk records, even if two workers race to create them.
+
+The processing procedure should be:
+
+1. Identify the chunk using the logical idempotency key.
+2. Check whether it's already successfully processed.
+3. Atomically claim work so two workers cannot both commit its result.
+4. Perform processing and write to a deterministic or attempt-specific S3 key.
+5. Commit the final result/status in PostgreSQL.
+6. On duplicate execution, return the existing completed result.
+
+**Important:** A simple `if status == COMPLETED` check without locking or a unique constraint is not sufficient. Two workers could both read PENDING and process simultaneously.
+
+Also, PostgreSQL and S3 do not share one transaction. Design the operation so a crash between S3 upload and PostgreSQL update can be retried safely. Temporary objects may need cleanup.
+
+### **Step 4: Introduce late acknowledgements carefully**
+
+Your earlier RabbitMQ results showed auto-acknowledged task deliveries. That is consistent with Celery's default early acknowledgement behavior.
+
+For tasks designed to be safely retried after crashes, consider:
+
+```
+@shared_task(    bind=True,    acks_late=True,)def process_csv(self, file_id, chunk_number):    ...
+```
+
+With `acks_late=True`, Celery acknowledges after task execution rather than before. This makes idempotency particularly important because worker crashes can lead to repeated execution.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://docs.celeryq.dev\&sz=32)
+
+Celery 5.5.2 documentation
+
+
+
+But there's an additional setting to investigate:
+
+```
+task_reject_on_worker_lost = True
+```
+
+Celery may otherwise acknowledge messages when a child process is lost, even with late acknowledgements enabled. Enabling worker-loss rejection can cause requeue loops, so test it with controlled failures before using it broadly.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://docs.celeryq.dev\&sz=32)
+
+Celery 5.5.1 documentation
+
+
+
+Don't apply these settings globally until your download, processing, upload and callback operations are safe under redelivery.
+
+### **Step 5: Configure a RabbitMQ Dead Letter Queue**
+
+A possible arrangement for CSV processing is:
+
+```
+Exchange: csv_exchange
+    |
+    v
+Queue: csv_queue
+    |
+    +-- successful → complete
+    |
+    +-- transient failure → Celery retry
+    |
+    +-- broker rejection without requeue
+                     |
+                     v
+                csv_dead_letter_exchange
+                     |
+                     v
+                csv_dlq
+```
+
+Implementation approach:
+
+1. Declare a durable `csv_dlq`.
+2. Declare `csv_dead_letter_exchange`.
+3. Bind the DLQ to the exchange.
+4. Configure a DLX policy on `csv_queue`.
+5. Explicitly decide which terminal failure cases should be rejected without requeue.
+6. Record application-level errors and failure details separately.
+
+For your RabbitMQ 3.13.7 installation, RabbitMQ supports policies for configuring dead-letter exchanges. Policies are generally preferable to hardcoded queue arguments because they can be changed without redeploying the declaring application.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.rabbitmq.com\&sz=32)
+
+RabbitMQ
+
+
+
+For a Celery task that has exhausted its retries, choose deliberately between a permanent-failure record and a separate failure message, or a broker-level reject path. Do not assume Celery automatically DLQs every failed task.
+
+### **Step 6: Test the failure scenarios**
+
+| Test                                  | Expected behavior                                          |
+| ------------------------------------- | ---------------------------------------------------------- |
+| S3 fails twice, succeeds third time   | Task eventually succeeds                                   |
+| CSV is permanently malformed          | No endless retries; terminal failure recorded              |
+| Worker crashes before acknowledgement | Task safely redelivered where configured                   |
+| Same chunk executes twice             | One committed logical result                               |
+| One chunk in a group fails            | Other completed chunks remain valid; failure is recorded   |
+| Chord header fails                    | Failure path handles aggregation; no false COMPLETED state |
+| Message enters DLQ                    | Available for inspection and controlled replay             |
+
+**Definition of done:** You can demonstrate recovery from temporary failures, safe handling of permanent failures, and no duplicate committed results during redelivery.
+
+## **Task 2 — Implement Database Scalability & Optimization**
+
+### **Step 1: Establish a database baseline**
+
+Use your current Grafana PostgreSQL panel and add deeper query analysis.
+
+Start with the same test workload at a fixed concurrency.
+
+Record:
+
+- Total completed workflows and failed workflows
+- Average and p95 task runtime
+- PostgreSQL connections
+- Query execution time
+- Database CPU and lock waits
+- Celery throughput
+
+Your existing dashboard already covers connections, but not all query-level metrics.
+
+### **Step 2: Identify expensive queries**
+
+Enable `pg_stat_statements` in PostgreSQL for query-level analysis.
+
+It requires the extension to be loaded through `shared_preload_libraries`, which generally involves a database restart, followed by creating the extension.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.postgresql.org\&sz=32)
+
+PostgreSQL
+
+
+
+After it's enabled, a useful query is:
+
+```
+SELECT
+    calls,
+    total_exec_time,
+    mean_exec_time,
+    rows,
+    query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;
+```
+
+This identifies SQL statements consuming the most cumulative execution time.
+
+For Django development, you can additionally use Django Debug Toolbar or `django-silk` in a controlled development environment.
+
+### **Step 3: Inspect slow queries**
+
+Suppose you discover this query is slow:
+
+```
+SELECT *
+FROM files_processinghistory
+WHERE file_id = 123
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+Run:
+
+```
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT *
+FROM files_processinghistory
+WHERE file_id = 123
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+Look for:
+
+- Sequential scans over large tables
+- Expensive sorting
+- High buffer reads
+- Large differences between estimated and actual row counts
+
+Don't add indexes without first checking how the query is used and whether the index improves its plan.
+
+### **Step 4: Optimize Django ORM operations**
+
+For example, suppose this code runs for every chunk:
+
+```
+chunk = ProcessingChunk.objects.get(id=chunk_id)file = chunk.file
+```
+
+If you fetch many chunk objects and then access `chunk.file` for each, you may create an N+1 query pattern.
+
+For that case:
+
+```
+chunks = ProcessingChunk.objects.select_related("file")
+```
+
+Other useful optimizations:
+
+- Use `values()` or `values_list()` when you don't need complete model instances.
+- Use `bulk_create()` for independently generated metadata rows.
+- Use `bulk_update()` where batching is appropriate.
+- Use `F()` expressions for simple atomic counter increments.
+- Avoid unnecessary repeated `File.save()` operations inside tight loops.
+
+**Important:** Bulk methods bypass some normal model `save()` behavior and signals, so use them only when those hooks aren't required.
+
+### **Step 5: Reduce database contention**
+
+Your parallel chunk tasks may all update the same File record.
+
+For example, imagine 100 chunks incrementing `completed_chunks`.
+
+Rather than allowing read-modify-write races, use an atomic database-side update:
+
+```
+from django.db.models import FFile.objects.filter(id=file_id).update(    completed_chunks=F("completed_chunks") + 1)
+```
+
+However, even atomic increments can become a hotspot when thousands of tasks update the same row.
+
+For higher throughput, consider recording per-chunk completion and aggregating progress periodically rather than updating one shared row after every tiny operation.
+
+This is an optimization to test—not something to implement prematurely.
+
+### **Step 6: Repeat the benchmark**
+
+Compare before and after:
+
+| Measurement                | Before optimization | After optimization |
+| -------------------------- | ------------------- | ------------------ |
+| SQL queries per workflow   | Measure             | Measure            |
+| Average SQL execution time | Measure             | Measure            |
+| p95 Celery task runtime    | Measure             | Measure            |
+| Successful workflows/sec   | Measure             | Measure            |
+| PostgreSQL CPU             | Measure             | Measure            |
+| Lock waiting               | Measure             | Measure            |
+
+**Definition of done:** You identify at least one real database bottleneck, optimize it, and demonstrate a measurable improvement under the same workload without introducing incorrect results.
+
+## **Task 3 — Implement Multipart Resume + File Integrity**
+
+Because you already have multipart initiation, part URL generation and completion, **don't reimplement those endpoints**. Extend them.
+
+### **Step 1: Persist multipart upload metadata**
+
+You need an upload session containing at least:
+
+| Field             | Example                             |
+| ----------------- | ----------------------------------- |
+| `upload_id`       | S3 multipart UploadId               |
+| `file_id`         | Django File record                  |
+| `s3_key`          | `uploads/123/source.csv`            |
+| `file_size`       | 20 GB                               |
+| `part_size`       | 64 MB                               |
+| `status`          | IN_PROGRESS                         |
+| `expected_sha256` | Original file checksum, if provided |
+
+You can extend an existing upload model instead of creating a new table.
+
+The key is that the UploadId must survive a browser refresh or network disconnection.
+
+### **Step 2: Implement an endpoint to list uploaded parts**
+
+For example:
+
+```
+GET /api/files/123/multipart/parts/
+```
+
+Your Django backend should:
+
+1. Authenticate the user.
+2. Verify ownership of the upload session.
+3. Read its `upload_id`, bucket and S3 key.
+4. Call S3's `ListParts` API.
+5. Return the uploaded part numbers and ETags.
+
+Example response:
+
+```
+{
+  "upload_id": "example-upload-id",
+  "uploaded_parts": [
+    {"part_number": 1, "etag": "etag-1"},
+    {"part_number": 2, "etag": "etag-2"},
+    {"part_number": 3, "etag": "etag-3"}
+  ]
+}
+```
+
+For large uploads, handle `ListParts` pagination; one response may not contain every part.
+
+### **Step 3: Resume from the missing parts**
+
+Your frontend compares the expected part numbers with the uploaded parts returned by S3.
+
+For example:
+
+### **Resumable upload — example**
+
+Illustration using 10 parts
+
+Part 1
+
+Part 2
+
+Part 3
+
+Part 4
+
+Part 5
+
+Part 6
+
+Part 7
+
+Part 8
+
+Part 9
+
+Part 10
+
+Parts 1–6 exist in S3. The client only needs to upload parts 7–10.
+
+For the missing parts:
+
+- Generate fresh presigned URLs.
+- Upload them in parallel with a bounded concurrency.
+- Retry failed parts.
+- Collect the successful ETags.
+- Submit the complete ordered part list.
+
+Avoid trusting only the client's local list of completed parts; S3 is the authoritative source for the parts currently stored in that upload session.
+
+### **Step 4: Handle browser restart and expired URLs**
+
+Test these scenarios:
+
+1. Browser refresh halfway through uploading.
+2. Internet disconnection after uploading 40% of the file.
+3. Presigned URL expiration.
+4. One part failing repeatedly.
+5. Upload session already completed or aborted.
+
+The user should be able to resume as long as the multipart upload session remains valid and its original file data is available to the browser.
+
+A new URL can be generated for an unfinished part without restarting the multipart session.
+
+### **Step 5: Verify file integrity**
+
+Choose one of two approaches.
+
+**Option A — S3 checksum validation**
+
+Use S3-supported checksum APIs during multipart upload and completion. The supported algorithm and whether the checksum is full-object or composite must be handled consistently.
+
+**Option B — Streaming SHA-256 verification**
+
+Calculate the full-file SHA-256 on the client and independently stream the uploaded object through a worker to calculate its SHA-256.
+
+Compare the two hashes before allowing processing.
+
+Example:
+
+```
+if uploaded_sha256 != expected_sha256:    mark_file_as_corrupted()else:    start_file_processing()
+```
+
+The pseudo-code is simple, but your actual worker should hash the object incrementally rather than loading a 20 GB file into RAM.
+
+### **Step 6: Implement deduplication**
+
+After verifying a file checksum:
+
+1. Look up whether the same content hash already exists.
+2. Confirm that an existing object is valid and the user is authorized to reuse it.
+3. Reuse the stored object if appropriate.
+4. Maintain the correct file ownership/reference metadata.
+5. Prevent concurrent duplicate uploads from creating conflicting content records.
+
+**Definition of done:** You can interrupt a 20 GB upload, resume only its missing parts, verify its integrity, and avoid duplicate physical storage where safe.
+
+## **Task 4 — Implement Horizontal Celery Worker Scaling**
+
+You already plan to compare concurrency 2 and 4. Do that first, because it establishes your baseline.
+
+Then compare **one worker with four processes** against **two worker instances with two processes each**.
+
+### **Step 1: Understand your baseline**
+
+Assume your existing setup is:
+
+```
+celery -A config.celery:app worker \
+  --loglevel=info \
+  -E \
+  --concurrency=4
+```
+
+That is one worker instance with four execution processes.
+
+Record your baseline:
+
+| Metric               | Baseline |
+| -------------------- | -------- |
+| Worker instances     | 1        |
+| Total concurrency    | 4        |
+| Successful tasks/sec | Measure  |
+| RabbitMQ peak Ready  | Measure  |
+| RabbitMQ drain time  | Measure  |
+| Celery RAM           | Measure  |
+| Host CPU             | Measure  |
+
+### **Step 2: Create multiple worker instances**
+
+An illustrative Docker Compose configuration:
+
+```
+services:
+  celery-worker:
+    build: .
+    command: >
+      celery -A config.celery:app worker
+      --loglevel=info
+      --concurrency=2
+      --hostname=worker@%h
+      -E
+    environment:
+      - CELERY_BROKER_URL=amqp://guest:guest@rabbitmq:5672//
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+```
+
+Adapt the image, environment and service name to your existing Compose configuration. Don't replace your working connection settings blindly.
+
+If the service is named `celery-worker`, you can scale it with:
+
+```
+docker compose -f <compose-file.yml> \
+  up -d --scale celery-worker=2
+```
+
+This requires a Compose service that supports replicas, including no conflicting fixed `container_name` and no duplicate fixed host-port bindings.
+
+Now you have:
+
+```
+RabbitMQ
+   |
+   +---- Celery Worker A (concurrency 2)
+   |
+   +---- Celery Worker B (concurrency 2)
+```
+
+Both consume from the same shared processing queues, provided their queue subscriptions are configured accordingly.
+
+### **Step 3: Verify that both workers are registered**
+
+Run:
+
+```
+celery -A config.celery:app inspect active
+```
+
+Execute that inside one of your worker containers, or through an environment with Celery and broker access.
+
+You should see responses from two distinct worker nodes.
+
+Also inspect:
+
+```
+celery -A config.celery:app inspect stats
+```
+
+Verify that each worker has concurrency 2.
+
+Flower should display the two workers, and RabbitMQ's consumer counts may increase depending on which queues each worker consumes.
+
+### **Step 4: Test identical workloads**
+
+Run these three experiments:
+
+| Test | Worker instances | Concurrency each | Total execution slots |
+| ---- | ---------------- | ---------------- | --------------------- |
+| A    | 1                | 2                | 2                     |
+| B    | 1                | 4                | 4                     |
+| C    | 2                | 2                | 4                     |
+
+This comparison is particularly useful.
+
+**B versus C** tests whether multiple worker instances behave differently when total execution slots remain the same.
+
+It does not automatically increase total computing power because both instances are still running on your laptop.
+
+Once you have additional hardware, you can test more meaningful horizontal capacity scaling across separate hosts.
+
+### **Step 5: Compare Grafana results**
+
+Focus on your existing dashboard:
+
+| Panel                      | Question                                       |
+| -------------------------- | ---------------------------------------------- |
+| RabbitMQ Peak Ready        | Did additional worker capacity reduce backlog? |
+| RabbitMQ/Celery Drain Time | Did processing finish sooner?                  |
+| Celery Tasks/sec           | Did successful task throughput increase?       |
+| Currently Executing Tasks  | Were execution slots fully utilized?           |
+| Docker CPU and RAM         | What resources did the workers consume?        |
+| Host CPU and RAM           | Did the machine become saturated?              |
+| PostgreSQL Connections     | Did adding workers increase DB pressure?       |
+| Redis Memory               | Did result-backend usage grow significantly?   |
+
+Be careful when interpreting the Celery task count: one submitted workflow can generate many tasks. Keep the workflow and file workload identical across tests.
+
+### **Step 6: Separate different task types**
+
+Your MFP already has `csv_queue`, `image_queue` and `pdf_queue`.
+
+As a further optimization, create dedicated worker pools.
+
+For example:
+
+```
+celery -A config.celery:app worker \
+  -Q csv_queue \
+  --concurrency=2 \
+  --hostname=csv@%h
+```
+
+And:
+
+```
+celery -A config.celery:app worker \
+  -Q image_queue,pdf_queue \
+  --concurrency=2 \
+  --hostname=media@%h
+```
+
+This allows independent resource allocation and prevents one workload type from occupying all worker processes.
+
+However, remember that your Celery chains and chords may also publish tasks to the default `celery` queue. Ensure those queues have consumers, or callbacks may remain unprocessed.
+
+### **Step 7: Determine the scaling limit**
+
+Here's the kind of experiment you eventually want:
+
+Hypothetical scaling behavior, not measured MFP results
+
+015304560124816
+
+In this hypothetical case, throughput almost stops improving beyond eight worker instances.
+
+That is when you investigate the shared bottleneck rather than adding more workers indefinitely.
+
+**Definition of done:** You can demonstrate multi-worker processing, measure performance improvements and identify when additional workers stop providing meaningful benefit.
+
+# **Part 3 — Recommended implementation order**
+
+These tasks depend on one another, so I would implement them in the following sequence.
+
+1. **Retry + Idempotency + DLQ**
+
+   Make the current workflow safe under exceptions, retries, crashes and duplicate execution. This reduces the risk of inconsistent results when you add workers.
+2. **Multipart Resume + Integrity**
+
+   Complete the upload pipeline and guarantee that corrupted or incomplete files aren't processed.
+3. **Database Scalability & Optimization**
+
+   Establish a baseline, find slow queries or contention, then optimize the operations that matter.
+4. **Horizontal Celery Worker Scaling**
+
+   Increase worker instances, compare performance and investigate the first bottleneck that limits throughput.
+
+## **Practical development checklist**
+
+## **MFP — Implementation Tracker**
+
+0/24 complete
+
+**1. Retry + DLQ + Idempotency**
+
+Classify transient and permanent errors
+
+Implement bounded retries and exponential backoff
+
+Create logical chunk idempotency keys
+
+Make S3 and PostgreSQL side effects retry-safe
+
+Configure RabbitMQ DLX/DLQ and terminal failure handling
+
+Test worker crashes, duplicate deliveries and chord failures
+
+**2. Multipart Resume + Integrity**
+
+Persist upload session identifiers
+
+Implement S3 ListParts endpoint
+
+Resume only missing parts
+
+Renew expired presigned URLs
+
+Verify object checksum
+
+Implement authorized deduplication
+
+**3. Database Optimization**
+
+Measure baseline database performance
+
+Enable pg_stat_statements
+
+Find slow/high-volume SQL queries
+
+Optimize indexes and ORM operations
+
+Investigate transaction contention
+
+Benchmark before vs after
+
+**4. Horizontal Scaling**
+
+Benchmark concurrency 2 vs 4
+
+Run two Celery worker containers
+
+Verify routing and worker registrations
+
+Compare one worker ×4 versus two workers ×2
+
+Test dedicated queue workers
+
+Measure throughput improvements and bottlenecks
+
+&#x20;Copy implementation checklist
+
+## **What I would implement first in your codebase**
+
+Start with `process_csv`**&#x20;reliability**, because it's already part of your Celery workflow and you can reuse your Grafana monitoring.
+
+Create a focused test with ten CSV chunks. Intentionally make chunk 7 fail twice, recover on the third attempt, and confirm that the final output contains ten correctly processed chunks with no duplicates.
+
+Then repeat the test with a permanent failure and with a worker crash before acknowledgement.
+
+Once those cases work, you can reuse the same reliability design for downloads, uploads, final callbacks and future horizontal-worker experiments.
+
+That gives you a clear progression from a functioning distributed file-processing application to one that can handle real failures and increasing workloads safely.

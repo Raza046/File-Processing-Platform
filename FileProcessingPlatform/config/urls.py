@@ -16,7 +16,7 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import path, include
-from files.views import AbortMultipartUploadView, CompleteFileUploadView, FileProcessingHistoryView, FileStatusView, FilesListView, FileUpdateView, GeneratePreSignedUrlView, InitiateFileUploadView, ListPartsUploadedView, StartProcessingFileView
+from files.views import AbortMultipartUploadView, CompleteFileUploadView, FileProcessingHistoryView, FileStatusView, FilesListView, FileUpdateView, GeneratePreSignedUrlView, InitiateFileUploadView, ListPartsUploadedView, StartProcessingFileView, health_check
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenRefreshView,
@@ -31,14 +31,16 @@ router.register(r'files', FileStatusView, basename='file_status')
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path('', include('django_prometheus.urls')),
     path('api/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('api/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('api/', include(router.urls)),
+    path('health', health_check, name='health_check'),
     path('api/file-upload/initiate', InitiateFileUploadView.as_view(), name='file_upload'),
     path('api/file-upload/presigned-url', GeneratePreSignedUrlView.as_view(), name='pre_signed_url'),
     path('api/file-upload/complete/', CompleteFileUploadView.as_view(), name='complete_upload'),
     path('api/file-upload/abort/', AbortMultipartUploadView.as_view(), name='upload_abort'), # File abort
-    path('api/file-upload/list-multipart/', ListPartsUploadedView.as_view(), name='multipart_list'), # File abort.
+    path('api/file-upload/list-multipart/', ListPartsUploadedView.as_view(), name='multipart_list'), # List File parts.
 
 
     # Start processing API's
