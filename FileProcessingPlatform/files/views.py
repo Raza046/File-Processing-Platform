@@ -2,15 +2,16 @@ from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import render
 from rest_framework.viewsets import ReadOnlyModelViewSet
-from rest_framework.generics import CreateAPIView, RetrieveAPIView, UpdateAPIView
+from rest_framework.generics import CreateAPIView, GenericAPIView, RetrieveAPIView, UpdateAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
 from rest_framework import status
 from rest_framework.response import Response
+from rest_framework.exceptions import APIException
 
 from files.permissions import IsOwnerOfFilePermission
 from files.tasks import process_file_chunk, start_file_processing
-from files.models import File, ProcessingHistory
+from files.models import File, ProcessingHistory, FileChunkProcessing
 from files.pagination import FileListPagination, ProcesingHistoryPagination
 from files.serializers import ( CompleteMultipartUploadSerializer, FileListSerializer, FileProcessingHistorySerializer, FileUpdateSerializer,
                                 FileUploadSerializer, GeneratePreSignedUrlSerializer, AbortMultipartUploadSerializer, ListPartsUploadedSerializer )
@@ -175,39 +176,110 @@ class ListPartsUploadedView(CreateAPIView):
         return Response(response, status = status.HTTP_200_OK)
 
 
-class StartProcessingFileView(RetrieveAPIView):
+class FileProcessingConflict(APIException):
+    status_code = 409
+    default_detail = "File is already processing or not ready."
+    default_code = "file_processing_conflict"
+
+class StartProcessingFileView(GenericAPIView):
     serializer_class = None
     model = File
     queryset = File.objects.all()
     permission_classes = [IsAuthenticated, IsOwnerOfFilePermission]
 
-    def get(self, request, *args, **kwargs):
+    def get_queryset(self):
+        return File.objects.filter(
+            uploaded_by=self.request.user
+        )
+
+    def post(self, request, *args, **kwargs):
+        file = self.get_object()
+        attempt_id = uuid.uuid4()
 
         with transaction.atomic():
-
-            # Perform database changes here.
-            file = self.get_object()
             updated = File.objects.filter(
                 id=file.id,
+                uploaded_by=request.user,
                 status=File.FileStatus.PENDING,
                 integrity_status=File.IntegrityStatus.PENDING,
             ).update(
                 status=File.FileStatus.PROCESSING,
                 integrity_status=File.IntegrityStatus.VERIFYING,
+                active_attempt_id=attempt_id,
             )
-            # file.status = File.FileStatus.PROCESSING
-            # file.save(update_fields=['status'])
 
             if updated != 1:
-                ValueError(
-                    "File cannot be finalized in its current state"
-                )
-            
-            transaction.on_commit(
-                lambda: start_file_processing(file.id)
+                raise FileProcessingConflict()
+
+            processing_hist = ProcessingHistory.objects.create(
+                file_id=file.id,
+                attempt_id=attempt_id,
+                status=(
+                    ProcessingHistory
+                    .ProcessingStatus.PROCESSING
+                ),
+                error_message="",
+                processing_started_at=timezone.now(),
             )
 
-        return Response("Processing Started..!", status = status.HTTP_200_OK)
+            FileChunkProcessing.objects.bulk_create([
+                FileChunkProcessing(
+                    processing_job=processing_hist,
+                    chunk_index=i,
+                    start_byte=i * file.chunk_size,
+                    end_byte=min(
+                        (i + 1) * file.chunk_size,
+                        file.file_size,
+                    ) - 1,
+                )
+                for i in range(total_chunks)
+            ])
+
+            # FileChunkProcessing.objects.create(processing_job=processing_hist, chunk_index, status, metadata)
+
+            transaction.on_commit(
+                lambda: start_file_processing(
+                    file.id,
+                    attempt_id,
+                )
+            )
+
+        return Response(
+            {
+                "file_id": str(file.id),
+                "attempt_id": str(attempt_id),
+                "status": "accepted",
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+    # def get(self, request, *args, **kwargs):
+
+    #     with transaction.atomic():
+
+    #         # Perform database changes here.
+    #         file = self.get_object()
+    #         updated = File.objects.filter(
+    #             id=file.id,
+    #             status=File.FileStatus.PENDING,
+    #             integrity_status=File.IntegrityStatus.PENDING,
+    #         ).update(
+    #             status=File.FileStatus.PROCESSING,
+    #             integrity_status=File.IntegrityStatus.VERIFYING,
+    #         )
+    #         # file.status = File.FileStatus.PROCESSING
+    #         # file.save(update_fields=['status'])
+
+    #         if updated != 1:
+    #             raise ValueError(
+    #                 "File cannot be finalized in its current state"
+    #             )
+            
+    #         transaction.on_commit(
+    #             lambda: start_file_processing(file.id)
+    #         )
+
+    #     return Response("Processing Started..!", status = status.HTTP_200_OK)
 
 
 # class FileUploadView(CreateAPIView):.

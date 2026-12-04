@@ -3,7 +3,18 @@ import math
 import uuid
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
+
+from files.services.exceptions import (
+    PermanentFileError,
+    TransientStorageError,
+)
 from math import ceil
 
 from django.conf import settings
@@ -29,6 +40,57 @@ class ChunkIntegrityError(Exception):
 
 class FileProcessingCancelled(Exception):
     pass
+
+
+TRANSIENT_S3_CODES = {
+    "InternalError",
+    "ServiceUnavailable",
+    "SlowDown",
+    "RequestTimeout",
+    "Throttling",
+    "ThrottlingException",
+}
+
+
+def classify_s3_error(exc):
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error", {})
+        code = error.get("Code", "")
+        http_status = exc.response.get(
+            "ResponseMetadata", {}
+        ).get("HTTPStatusCode")
+
+        if code in TRANSIENT_S3_CODES or http_status in {
+            429, 500, 502, 503, 504
+        }:
+            return TransientStorageError(
+                "Temporary S3 service failure"
+            )
+
+        if code in {"NoSuchKey", "NotFound", "404"}:
+            return PermanentFileError(
+                "Required S3 object does not exist"
+            )
+
+        return PermanentFileError(
+            "S3 rejected the storage request"
+        )
+
+    if isinstance(
+        exc,
+        (
+            ConnectTimeoutError,
+            ReadTimeoutError,
+            EndpointConnectionError,
+            ConnectionError,
+            TimeoutError,
+        ),
+    ):
+        return TransientStorageError(
+            "Temporary S3 connection failure"
+        )
+
+    return exc
 
 
 def download_from_localstack_s3(bucket_name, object_key, start, end, expected_hash):
@@ -82,9 +144,18 @@ def download_from_localstack_s3(bucket_name, object_key, start, end, expected_ha
             "size": len(file_content),
         }
 
-    except ClientError as e:
-        print("S3 download failed: %s", e)
-        raise
+    # except ClientError as e:
+    #     print("S3 download failed: %s", e)
+    #     raise
+    except (
+        ClientError,
+        ConnectTimeoutError,
+        ReadTimeoutError,
+        EndpointConnectionError,
+        ConnectionError,
+        TimeoutError,
+    ) as exc:
+        raise classify_s3_error(exc) from exc
 
 
 def create_multipart_upload(file_name, file_size):

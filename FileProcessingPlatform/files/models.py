@@ -53,6 +53,11 @@ class File(CommonDateTimeAbstractModel):
     chunk_size = models.PositiveBigIntegerField(validators=[MinValueValidator(1)])
     chunk_hashes = models.JSONField(default=list, blank=True)
     integrity_status = models.CharField(choices=IntegrityStatus.choices, default=IntegrityStatus.PENDING, max_length=100)
+    active_attempt_id = models.UUIDField(
+        null=True,
+        blank=True,
+        db_index=True,
+    )
     # parts_completed = models.PositiveIntegerField(default=0)
 
     def __str__(self):
@@ -82,8 +87,44 @@ class ProcessingHistory(CommonDateTimeAbstractModel):
     processing_started_at = models.DateTimeField(null=True, blank=True)
     processing_completed_at = models.DateTimeField(null=True, blank=True)
     duration = models.FloatField(null=True, blank=True)  # seconds
+    attempt_id = models.UUIDField(
+        default=uuid.uuid4,
+        unique=True,
+        editable=False,
+    )
+    error_code = models.CharField(max_length=80, blank=True)
+    failed_chunk_index = models.PositiveIntegerField(null=True, blank=True)
 
     def __str__(self):
         return f"{self.file.file_name} ({self.status})"
 
 
+class FileChunkProcessing(models.Model):
+    processing_job = models.ForeignKey(
+        ProcessingHistory,
+        on_delete=models.CASCADE,
+        related_name="chunks",
+    )
+
+    chunk_index = models.PositiveIntegerField()
+
+    status = models.CharField(
+        max_length=20,
+        choices=[
+            ("pending", "Pending"),
+            ("processing", "Processing"),
+            ("completed", "Completed"),
+            ("failed", "Failed"),
+        ],
+        default="pending",
+    )
+
+    metadata = models.JSONField(default=dict)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["processing_job", "chunk_index"],
+                name="unique_job_chunk",
+            )
+        ]

@@ -1,31 +1,31 @@
 
 COMPOSE := docker compose -f docker-compose.local.yml
-BACKEND := django-backend
+BACKEND := backend
 
 .PHONY: help setup up down migrate seed test smoke logs
 
 .DEFAULT_GOAL := help
 
 help:
-	@echo "MFP - Available commands:"
-	@echo "  make setup    Build and initialize project"
-	@echo "  make up       Start Docker services"
-	@echo "  make down     Stop Docker services"
-	@echo "  make migrate  Run Django migrations"
-	@echo "  make seed     Initialize S3 and sample file"
-	@echo "  make test     Run automated tests"
-	@echo "  make smoke    Run smoke tests"
-	@echo "  make logs     View service logs"
+	@echo "MFP commands:"
+	@echo "  make setup"
+	@echo "  make up"
+	@echo "  make down"
+	@echo "  make migrate"
+	@echo "  make seed"
+	@echo "  make test"
+	@echo "  make smoke"
+	@echo "  make logs SERVICE=backend"
 
-# setup:
-# 	$(COMPOSE) config -q
-# 	$(COMPOSE) up -d --build --wait
-# 	$(MAKE) migrate
-# 	$(MAKE) seed
-# 	$(MAKE) smoke
+setup:
+	$(COMPOSE) config -q
+	$(COMPOSE) up -d --build --wait
+	$(MAKE) migrate
+	$(MAKE) seed
+	$(MAKE) smoke
 
 up:
-	$(COMPOSE) up build -d
+	$(COMPOSE) up -d
 
 down:
 	$(COMPOSE) down
